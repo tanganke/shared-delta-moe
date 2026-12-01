@@ -148,6 +148,48 @@ class HierDeltaMoE(DeltaMoE):
             out.router_norm_eps = self.router_norm_eps
             return out
 
+    def topk_with_groups(
+        self,
+        x: Tokens,
+        router: nn.Module | None = None,
+        fixed_groups: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor]]:
+        r"""Two-level routing returning ``(idx, weight, (gi, hg))``; when ``fixed_groups`` is given, reuse its
+        outer group indices ``gi`` (T, S) and renormalised group weights ``hg`` (T, S) and only re-route within
+        those groups on ``x`` (``looped`` ``"fixed_group"`` routing)."""
+        col, delta, pad = self._tables(x.device)
+        G = col.shape[0]
+        if self.force is not None:
+            idx, w = forced_slots(x, self._forced_index(), self.top_k)
+            S = G if self.group_top_k is None else self.group_top_k
+            fg = torch.full((x.shape[0], S), int(self.force[0]), dtype=torch.int64, device=x.device)
+            fh = torch.zeros(x.shape[0], S, dtype=torch.float32, device=x.device)
+            fh[:, 0] = 1.0
+            return idx, w, (fg, fh)
+        router = self.router if router is None else router
+        logits = router(self._router_input(x, router))
+        if fixed_groups is None:
+            pick = replay(router, logits, lambda: hier_topk(logits.detach(), col, pad, self.k1, self.group_top_k)[:2])
+            gi, pj, w = hier_topk(logits, col, pad, self.k1, self.group_top_k, pick)
+            h = logits.float()[:, :G].softmax(-1)
+            if self.group_top_k is not None:
+                h = h.gather(1, gi)
+                h = h / h.sum(-1, keepdim=True)
+            hg = h
+        else:
+            gi, hg = fixed_groups
+            inner = logits.float()[:, G:][:, col].masked_fill(pad, float("-inf"))  # T G M
+            if self.group_top_k is not None:
+                inner = inner.gather(1, gi[..., None].expand(-1, -1, inner.shape[-1]))
+            # Top-k on pre-softmax masked logits so padded (-inf) columns never tie with underflowed 0.0 probs
+            pj = replay(router, logits, lambda: inner.detach().topk(self.k1, dim=-1).indices)
+            p = inner.softmax(-1)
+            pv = p.gather(-1, pj)
+            pv = pv / pv.sum(-1, keepdim=True)
+            w = (hg[..., None] * pv).flatten(1)
+        e = delta[gi[..., None], pj].flatten(1)  # T S*k1
+        return torch.where(e < 0, self.n_delta, e), w, (gi, hg)
+
     def topk(self, x: Tokens, router: nn.Module | None = None) -> tuple[Tensor, Tensor]:
         r"""Route tokens to the flattened DeltaMoE slots.
 

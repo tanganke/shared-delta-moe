@@ -24,6 +24,7 @@ copies the routing into the block's ``route_idx`` / ``route_r`` buffers for the 
 The MLP and the routed deltas are fused Triton kernels, registered custom ops under torch.compile.
 """
 
+import copy
 from functools import partial
 from typing import Any
 
@@ -32,6 +33,7 @@ from torch import Tensor, nn
 
 from .models.grid import GridHierDeltaMoE, code_bits
 from .models.hier import HierDeltaMoE
+from .models.looped import ROUTINGS, LoopUpdate
 from .models.routed_linear import set_table, to_sets
 
 # name -> dimension sharded over the tensor-parallel ranks (the intermediate one); others are replicated
@@ -56,24 +58,64 @@ def _tp() -> tuple[int, int]:
 
 class _VllmBlock:
     """The forward of both blocks: route, the fused kernel on this rank's slice (grids at decode sizes: the CUDA
-    matrix kernel), all-reduce."""
+    matrix kernel), all-reduce. When part of a looped stack, round 0 also writes its routing (or outer groups for
+    ``fixed_group``) into pre-allocated buffers read by ``_LoopAliasMLP`` in later rounds (CUDA-graph safe)."""
 
     grid = False
+    _loop_mode: str | None = None
 
-    def forward(self, x: Tensor) -> Tensor:
+    def _run_kernel(self, x: Tensor, idx: Tensor, r: Tensor, shape: torch.Size) -> Tensor:
         from vllm.distributed import tensor_model_parallel_all_reduce
 
         from .triton_kernels import fused_moe
         from .triton_kernels.fused import grid_moe_any
 
-        shape = x.shape
-        x = x.reshape(-1, shape[-1])
-        idx, r = self.topk(x)  # type: ignore[attr-defined]
         base, deltas = (self.gate, self.up, self.down), self._kernel_deltas()  # type: ignore[attr-defined]
         y = (grid_moe_any if self.grid else fused_moe)(x, idx, r, self.n_delta, base, deltas)  # type: ignore[attr-defined]
         if self.tp > 1:  # type: ignore[attr-defined]
             y = tensor_model_parallel_all_reduce(y)
         return y.view(shape)
+
+    def forward(self, x: Tensor) -> Tensor:
+        shape = x.shape
+        xs = x.reshape(-1, shape[-1])
+        mode = self._loop_mode
+        if mode == "fixed":
+            idx, r = self.topk(xs)  # type: ignore[attr-defined]
+            T = xs.shape[0]
+            self._loop_idx[:T].copy_(idx)  # type: ignore[attr-defined]
+            self._loop_r[:T].copy_(r)  # type: ignore[attr-defined]
+        elif mode == "fixed_group":
+            idx, r, (gi, hg) = self.topk_with_groups(xs)  # type: ignore[attr-defined]
+            T = xs.shape[0]
+            self._loop_gi[:T].copy_(gi)  # type: ignore[attr-defined]
+            self._loop_hg[:T].copy_(hg)  # type: ignore[attr-defined]
+        else:
+            idx, r = self.topk(xs)  # type: ignore[attr-defined]
+        return self._run_kernel(xs, idx, r, shape)
+
+
+class _LoopAliasMLP(nn.Module):
+    """Round > 0 MLP alias for a looped ``_VllmBlock``: shares all weights with ``orig`` (not a submodule, so no
+    duplicate parameters) and reads round 0's routing / group buffers under ``fixed`` / ``fixed_group``."""
+
+    def __init__(self, orig: _VllmBlock, mode: str) -> None:
+        super().__init__()
+        self.__dict__["_orig"] = orig
+        self._mode = mode
+
+    def forward(self, x: Tensor) -> Tensor:
+        orig = self._orig
+        shape = x.shape
+        xs = x.reshape(-1, shape[-1])
+        T = xs.shape[0]
+        if self._mode == "fixed":
+            idx, r = orig._loop_idx[:T], orig._loop_r[:T]
+        elif self._mode == "fixed_group":
+            idx, r, _ = orig.topk_with_groups(xs, fixed_groups=(orig._loop_gi[:T], orig._loop_hg[:T]))
+        else:
+            idx, r = orig.topk(xs)
+        return orig._run_kernel(xs, idx, r, shape)
 
 
 class VllmHierDeltaMoeBlock(_VllmBlock, HierDeltaMoE):
@@ -91,6 +133,7 @@ class VllmHierDeltaMoeBlock(_VllmBlock, HierDeltaMoE):
         HierDeltaMoE.__init__(self, config.hidden_size, inter // tp, c["group_sizes"], c["group_zeros"], c["top_k"],
                               c.get("group_top_k"))  # fmt: skip
         self.tp, self.force = tp, c.get("force")  # [g, e]: forced routing (DeltaMoE.force)
+        self.router_norm_eps = c.get("router_norm_eps")
         for name, dim in SHARD_DIM.items():
             getattr(self, name).weight_loader = partial(_load_shard, dim=dim, rank=rank, tp=tp)
         self._tables(self.gate.device)  # built now, not while vLLM traces the forward
@@ -114,6 +157,7 @@ class VllmGridHierDeltaMoeBlock(_VllmBlock, GridHierDeltaMoE):
                                   symmetric=c.get("symmetric", False))  # fmt: skip
         assert self.kernel_ok(), "vllm_plugin: grid MLP deltas need 2-bit codes and a power-of-2 group"
         self.tp, self.grid, self.force = tp, True, c.get("force")
+        self.router_norm_eps = c.get("router_norm_eps")
         for name, dim in GRID_SHARD_DIM.items():
             if hasattr(self, name):  # symmetric grids have no z_
                 getattr(self, name).weight_loader = partial(_load_shard, dim=dim, rank=rank, tp=tp)
@@ -242,6 +286,175 @@ def register() -> None:
             assert hd is None or hd == vllm_config.model_config.dtype, "vllm_plugin: routed lm_head needs head_dtype unset"
             _routed_lm_head(self, rd)
 
+    model_init, model_forward = M.Qwen3_5Model.__init__, M.Qwen3_5Model.forward
+
+    def _model_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
+        model_init(self, vllm_config=vllm_config, prefix=prefix)
+        _setup_vllm_loop(self, vllm_config, prefix)
+
+    def _model_forward(
+        self: Any,
+        input_ids: Tensor | None,
+        positions: Tensor,
+        intermediate_tensors: Any = None,
+        inputs_embeds: Tensor | None = None,
+    ) -> Any:
+        if getattr(self, "_loop_cfg", None) is None:
+            return model_forward(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+        return _run_vllm_loop(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+
     M.Qwen3_5DecoderLayer.__init__ = _init  # type: ignore[method-assign]
     M.Qwen3_5ForCausalLMBase.__init__ = _lm_init  # type: ignore[method-assign]
+    M.Qwen3_5Model.__init__ = _model_init  # type: ignore[method-assign]
+    M.Qwen3_5Model.forward = _model_forward  # type: ignore[method-assign]
     M.Qwen3_5DecoderLayer._hier_delta_moe = True  # type: ignore[attr-defined]
+
+
+def _setup_vllm_loop(model: Any, vllm_config: Any, prefix: str) -> None:
+    """Wire ``config.loop`` into vLLM's ``Qwen3_5Model``: adds ``loop_update`` (loaded from the checkpoint),
+    allocates per-round KV / GatedDeltaNet cache aliases sharing all weights, and pre-allocates CUDA-graph-safe
+    routing buffers on looped ``_VllmBlock`` MLPs."""
+    from vllm.distributed import get_pp_group
+    from vllm.model_executor.layers.attention import Attention
+
+    config = model.config
+    c = getattr(config, "loop", None)
+    if c is None or c.get("repeats", 1) <= 1:
+        model.__dict__["_loop_cfg"] = None
+        return
+
+    assert get_pp_group().world_size == 1, "vllm_plugin: looped layers require pipeline_parallel_size == 1"
+    a, size, repeats, routing = int(c["start"]), int(c["size"]), int(c["repeats"]), str(c["routing"])
+    b, n = a + size, config.num_hidden_layers
+    assert 0 <= a < b <= n and repeats >= 2 and routing in ROUTINGS, f"invalid loop config: {c}"
+    assert getattr(config, "routed_deltas", None) is None, "vllm_plugin: loop + routed_deltas not supported together"
+
+    dev = model.embed_tokens.weight.device
+    model.loop_update = LoopUpdate(
+        config.hidden_size, int(c["feedback_rank"]), config.rms_norm_eps, float(c.get("update_init", 0.1)), dev
+    )
+
+    def _clone_module(mod: nn.Module) -> Any:
+        # Copy _modules/_parameters/_buffers dicts so mutating alias submodules never clobbers round 0.
+        m = copy.copy(mod)
+        m._modules = mod._modules.copy()
+        m._parameters = mod._parameters.copy()
+        m._buffers = mod._buffers.copy()
+        return m
+
+    kv_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
+    assert kv_dtype in ("auto", "bfloat16", "float16"), (
+        f"vllm_plugin: looped aliases do not yet support quantized kv_cache_dtype={kv_dtype!r}"
+    )
+    cg_sizes = getattr(vllm_config.compilation_config, "cudagraph_capture_sizes", None) or [0]
+    max_tokens = max(int(vllm_config.scheduler_config.max_num_batched_tokens), int(max(cg_sizes)))
+    static_ctx = vllm_config.compilation_config.static_forward_context
+    for i in range(a, b):
+        mlp = model.layers[i].mlp
+        if isinstance(mlp, _VllmBlock):
+            mlp._loop_mode = routing
+            if routing == "fixed":
+                mlp.register_buffer("_loop_idx", torch.zeros(max_tokens, mlp.top_k, dtype=torch.long, device=dev), persistent=False)
+                mlp.register_buffer("_loop_r", torch.zeros(max_tokens, mlp.top_k, dtype=torch.float32, device=dev), persistent=False)
+            elif routing == "fixed_group":
+                assert isinstance(mlp, HierDeltaMoE), "fixed_group requires HierDeltaMoE blocks"
+                S = len(mlp.group_sizes) if mlp.group_top_k is None else mlp.group_top_k
+                mlp.register_buffer("_loop_gi", torch.zeros(max_tokens, S, dtype=torch.long, device=dev), persistent=False)
+                mlp.register_buffer("_loop_hg", torch.zeros(max_tokens, S, dtype=torch.float32, device=dev), persistent=False)
+
+    aliases: list[list[Any]] = [[model.layers[i] for i in range(a, b)]]
+    for r in range(1, repeats):
+        round_layers = []
+        for j in range(size):
+            orig = model.layers[a + j]
+            slot = n + (r - 1) * size + j
+            alias_prefix = f"{prefix}.layers.{slot}" if prefix else f"layers.{slot}"
+            layer_alias = _clone_module(orig)
+            layer_alias.layer_idx = slot
+            if orig.layer_type == "full_attention":
+                sa = orig.self_attn
+                sa_alias = _clone_module(sa)
+                sa_alias.attn = Attention(
+                    sa.num_heads,
+                    sa.head_dim,
+                    sa.scaling,
+                    num_kv_heads=sa.num_kv_heads,
+                    cache_config=vllm_config.cache_config,
+                    quant_config=vllm_config.quant_config,
+                    prefix=f"{alias_prefix}.self_attn.attn",
+                    **(
+                        {"layer_idx": slot, "dual_chunk_attention_config": sa.dual_chunk_attention_config}
+                        if getattr(sa, "dual_chunk_attention_config", None)
+                        else {}
+                    ),
+                )
+                layer_alias.self_attn = sa_alias
+            elif orig.layer_type == "linear_attention":
+                gdn = orig.linear_attn
+                gdn_alias = _clone_module(gdn)
+                gdn_alias.prefix = f"{alias_prefix}.linear_attn"
+                gdn_alias.layer_idx = slot
+                if "kv_cache" in gdn.__dict__:
+                    gdn_alias.kv_cache = [torch.tensor([]) for _ in gdn.kv_cache]
+                if gdn_alias.prefix in static_ctx:
+                    raise ValueError(f"Duplicate layer name: {gdn_alias.prefix}")
+                static_ctx[gdn_alias.prefix] = gdn_alias
+                layer_alias.linear_attn = gdn_alias
+            else:
+                raise ValueError(f"Invalid layer_type {orig.layer_type}")
+            if isinstance(orig.mlp, _VllmBlock):
+                layer_alias.mlp = _LoopAliasMLP(orig.mlp, routing)
+            round_layers.append(layer_alias)
+        aliases.append(round_layers)
+    model.__dict__["_loop_cfg"] = (a, b, repeats)
+    model.__dict__["_loop_aliases"] = aliases
+
+
+def _run_vllm_loop(
+    model: Any,
+    input_ids: Tensor | None,
+    positions: Tensor,
+    intermediate_tensors: Any,
+    inputs_embeds: Tensor | None,
+) -> Any:
+    hidden_states = inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids)
+    residual: Tensor | None = None
+    aux_hidden_states = model._maybe_add_hidden_state([], 0, hidden_states, residual)
+
+    a, b, repeats = model._loop_cfg
+    for layer_idx in range(a):
+        hidden_states, residual = model.layers[layer_idx](
+            positions=positions, hidden_states=hidden_states, residual=residual
+        )
+        model._maybe_add_hidden_state(aux_hidden_states, layer_idx + 1, hidden_states, residual)
+
+    anchor = hidden_states if residual is None else (hidden_states + residual)
+
+    def run_stack(x: Tensor, round_layers: list[Any]) -> Tensor:
+        # Clone x so vLLM's fused RMSNorm in-place residual add never mutates the loop anchor.
+        hs, res = x.clone(), None
+        for layer in round_layers:
+            hs, res = layer(positions=positions, hidden_states=hs, residual=res)
+        return hs if res is None else (hs + res)
+
+    aliases = model._loop_aliases
+    h = run_stack(anchor, aliases[0])
+    for r in range(1, repeats):
+        h = model.loop_update.blend(h, run_stack(anchor + model.loop_update.feedback(h), aliases[r]))
+
+    hidden_states, residual = h, None
+    model._maybe_add_hidden_state(aux_hidden_states, b, hidden_states, residual)
+
+    for layer_idx in range(b, model.end_layer):
+        hidden_states, residual = model.layers[layer_idx](
+            positions=positions, hidden_states=hidden_states, residual=residual
+        )
+        model._maybe_add_hidden_state(aux_hidden_states, layer_idx + 1, hidden_states, residual)
+
+    if residual is None:
+        hidden_states = model.norm(hidden_states)
+    else:
+        hidden_states, _ = model.norm(hidden_states, residual)
+    if aux_hidden_states:
+        return hidden_states, aux_hidden_states
+    return hidden_states

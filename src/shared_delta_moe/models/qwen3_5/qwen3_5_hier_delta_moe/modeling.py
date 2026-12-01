@@ -37,6 +37,7 @@ class Qwen3_5HierDeltaMoeBlock(HierDeltaMoE):
         super().__init__(config.hidden_size, config.intermediate_size, c["group_sizes"], c["group_zeros"], c["top_k"],
                          c.get("group_top_k"))  # fmt: skip
         self.force = c.get("force")  # [g, e]: every token to expert e of group g (DeltaMoE.force)
+        self.router_norm_eps = c.get("router_norm_eps")
 
 
 class Qwen3_5GridHierDeltaMoeBlock(GridHierDeltaMoE):
@@ -53,6 +54,7 @@ class Qwen3_5GridHierDeltaMoeBlock(GridHierDeltaMoE):
                          c.get("group_top_k"), levels=c["levels"], group=c.get("group", 128),
                          symmetric=c.get("symmetric", False))  # fmt: skip
         self.force = c.get("force")
+        self.router_norm_eps = c.get("router_norm_eps")
 
 
 def _block(config: Any) -> HierDeltaMoE:

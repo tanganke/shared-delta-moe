@@ -78,8 +78,12 @@ def loop_layers(model: nn.Module, start: int, size: int, repeats: int, routing: 
     ref = stack[0].input_layernorm.weight
     text.loop_update = (LoopUpdate(cfg.hidden_size, feedback_rank, cfg.rms_norm_eps, update_init, ref.device)
                         if repeats > 1 else None)  # fmt: skip
-    text.__dict__["_loop_moes"] = [loopable(layer.mlp) for layer in stack if isinstance(layer.mlp, DeltaMoE)]
+    moes = [loopable(layer.mlp) for layer in stack if isinstance(layer.mlp, DeltaMoE)]
+    if routing == "fixed_group":
+        assert moes and all(isinstance(m, HierDeltaMoE) for m in moes), "fixed_group requires HierDeltaMoE layers"
+    text.__dict__["_loop_moes"] = moes
     text.loop_aux = None
+    text.loop_kl = None
     text.__class__ = LoopedQwen3_5TextModel
     return model
 
@@ -120,8 +124,11 @@ class LoopedQwen3_5TextModel(M.Qwen3_5TextModel):
         c, n = self.config.loop, self.config.num_hidden_layers
         a, b = c["start"], c["start"] + c["size"]
 
+        layer_types = self.config.layer_types
+
         def call(layer: nn.Module, h: torch.Tensor, i: int, run: Any) -> torch.Tensor:
-            return run(h, position_embeddings=position_embeddings, attention_mask=masks[self.config.layer_types[i]],
+            # Do not capture `self` in `call`: checkpoint recompute_fn would form an autograd cycle with self.loop_aux.
+            return run(h, position_embeddings=position_embeddings, attention_mask=masks[layer_types[i]],
                        position_ids=text_position_ids, past_key_values=past_key_values, use_cache=use_cache,
                        **kwargs)  # fmt: skip
 
@@ -137,18 +144,22 @@ class LoopedQwen3_5TextModel(M.Qwen3_5TextModel):
                 h = checkpoint(keep_routing(one, self._loop_moes), h, use_reentrant=False) if ckpt else one(h)
             return h
 
-        self.loop_aux = [] if self.training else None
-        aux = self.loop_aux if any(not isinstance(m, HierDeltaMoE) for m in self._loop_moes) else None
+        self.loop_aux = [] if (self.training and self._loop_moes) else None
+        has_anchor = self.training and any(getattr(m, "_router_anchor", None) is not None for m in self._loop_moes)
+        self.loop_kl = [] if has_anchor else None
+        aux = self.loop_aux
+        anchor_kl = self.loop_kl
         valid_mask = (
             raw_mask[:, raw_mask.shape[1] - inputs_embeds.shape[1]:]
-            if aux is not None and isinstance(raw_mask, torch.Tensor) and raw_mask.ndim == 2
+            if (aux is not None or anchor_kl is not None)
+            and isinstance(raw_mask, torch.Tensor) and raw_mask.ndim == 2
             and raw_mask.shape[0] == inputs_embeds.shape[0] and raw_mask.shape[1] >= inputs_embeds.shape[1]
             else None
         )
         h = inputs_embeds
         for i in range(a):
             h = call(self.layers[i], h, i, self.layers[i])
-        h = loop(stack, h, self.loop_update, c["repeats"], self._loop_moes, c["routing"], aux, valid_mask)
+        h = loop(stack, h, self.loop_update, c["repeats"], self._loop_moes, c["routing"], aux, valid_mask, anchor_kl)
         for i in range(b, n):
             h = call(self.layers[i], h, i, self.layers[i])
         return M.Qwen3_5ModelOutputWithPast(last_hidden_state=self.norm(h), past_key_values=past_key_values)

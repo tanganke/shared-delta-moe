@@ -26,6 +26,13 @@ vLLM finds plugins only through package metadata, in every process, workers incl
   for this rank's shard, with one more fused launch. The block's `delta_router` routes the block input in its
   first projection, and the block's other projections reuse that routing.
 
+- **Looped layers (`loop` in text config):** when `text_config.loop` has `repeats > 1`, the plugin builds
+  `model.loop_update` (loaded from the checkpoint) and creates zero-duplicate-weight round aliases for layers
+  `[start, start + size)` across rounds `1 .. repeats - 1`, each with its own KV cache / GatedDeltaNet state slot
+  in `static_forward_context`. `VllmHierDeltaMoeBlock` and `VllmGridHierDeltaMoeBlock` support `"fixed"`,
+  `"fixed_group"`, and `"dynamic"` routing using pre-allocated CUDA-graph-safe routing buffers (requires `pp=1`
+  and `routed_deltas` unset).
+
 ## Tensor parallelism
 
 - **MLPs:** split along the intermediate dimension I, as vLLM's own MLP. $W_g$, $W_u$ and their deltas are split

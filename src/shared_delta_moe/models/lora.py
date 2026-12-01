@@ -21,7 +21,7 @@ from torch import Tensor, nn
 from ..ops import gmm, recompute_saved, sort_rows
 from ..type_hints import Tokens
 from .delta_moe import DeltaMoE
-from .packed import PROJ
+from .packed import PROJ, PackedDeltaMoE
 
 
 class _ExpertLoRA:
@@ -178,3 +178,47 @@ def add_expert_lora(moe: DeltaMoE, rank: int, alpha: float, dtype: torch.dtype =
     moe.__class__ = _LORA[cls]
     moe.lora_scale = alpha / rank
     return moe
+
+
+@torch.no_grad()
+def fold_expert_lora(moe: DeltaMoE) -> DeltaMoE:
+    r"""Fold each delta expert's LoRA :math:`\tfrac{\alpha}{r} B_{e,p} A_{e,p}` into dense ``d_<p>`` in place,
+    removing the LoRA parameters and ``_ExpertLoRA`` mixin (preserving any other mixins such as ``_LoopRouting``).
+
+    Dense ``DeltaMoE`` / ``HierDeltaMoE`` only (packed delta formats cannot absorb arbitrary dense updates in place).
+    """
+    assert isinstance(moe, _ExpertLoRA), "fold_expert_lora: module has no expert LoRA"
+    assert not isinstance(moe, PackedDeltaMoE), "fold_expert_lora: dense DeltaMoE / HierDeltaMoE only"
+    scale = float(moe.lora_scale)
+    for p in PROJ:
+        a = getattr(moe, f"lora_a_{p}")
+        b = getattr(moe, f"lora_b_{p}")
+        d = getattr(moe, f"d_{p}")
+        for e in range(d.shape[0]):
+            upd = torch.mm(b[e].float(), a[e].float())
+            upd.mul_(scale).add_(d[e].float())
+            d[e].copy_(upd.to(d.dtype))
+        delattr(moe, f"lora_a_{p}")
+        delattr(moe, f"lora_b_{p}")
+    moe.clear_decoded_weights()
+    if "lora_scale" in moe.__dict__:
+        del moe.__dict__["lora_scale"]
+    # Strip _ExpertLoRA (and any dynamic _LORA wrapper) from MRO while keeping other mixins (e.g. _LoopRouting).
+    mro = type(moe).__mro__[1:]
+    below = next(c for c in mro if not issubclass(c, _ExpertLoRA) and issubclass(c, DeltaMoE))
+    above = [
+        c for c in mro[: mro.index(below)]
+        if c is not _ExpertLoRA and not issubclass(c, _ExpertLoRA) and not issubclass(c, DeltaMoE)
+    ]
+    if not above:
+        moe.__class__ = below
+    else:
+        key = tuple(above) + (below,)
+        if key not in _FOLDED_CLS:
+            name = "".join(c.__name__.lstrip("_") for c in above) + below.__name__
+            _FOLDED_CLS[key] = type(name, (*above, below), {})
+        moe.__class__ = _FOLDED_CLS[key]
+    return moe
+
+
+_FOLDED_CLS: dict[tuple[type, ...], type] = {}

@@ -22,6 +22,7 @@ looped model computes the same function as the plain model. $\sigma(u)$ starts a
 | `routing` | rounds after round 0 |
 |---|---|
 | `"fixed"` | reuse round 0's indices and weights; the router runs once per forward, and the reused weights keep their gradient |
+| `"fixed_group"` | `HierDeltaMoE` only: reuse round 0's outer group indices and weights, re-route within-group experts each round |
 | `"dynamic"` | route again |
 
 `loopable(moe)` turns a block's `topk` into one that does this inside a loop and is unchanged outside one. Any
@@ -29,8 +30,7 @@ DeltaMoE takes it, including HierDeltaMoE and the packed formats. Saved routes a
 routed attention deltas ([routed-deltas.md](routed-deltas.md)) route through `moe.topk(x, delta_router)`, so they are
 fixed together with the MLP.
 
-**Balance loss.** `loop(..., aux=[])` collects the Switch balance loss $E \sum_e f_e P_e$ of every routing call: round
-0 only under fixed routing, every round under dynamic routing. It works for flat routers only.
+**Balance loss & KL anchor.** `loop(..., aux=[])` collects the Switch balance loss of every routing call (`balance_loss` for flat routers, `hier_balance_loss` for `HierDeltaMoE`: round 0 only under `fixed`, every round under `dynamic` and `fixed_group`, with outer group loss skipped on rounds > 0 under `fixed_group`). `set_router_anchor(model)` snapshots each router weight as a non-persistent buffer so `loop(..., anchor_kl=[])` collects `router_kl_anchor_loss` ($\mathrm{KL}(p_\text{ref} \| p_\theta)$) on `model.model.loop_kl` without destroying pretrained domain routing. `fold_expert_lora(moe)` folds dense `DeltaMoE` / `HierDeltaMoE` expert LoRAs into `d_<p>` in place for inference export.
 
 ## Qwen3.5
 
