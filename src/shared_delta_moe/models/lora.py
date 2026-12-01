@@ -4,9 +4,12 @@ away). A zero expert (the base alone) gets none: give the base its own LoRA as a
 
 The block runs the materialised per-expert loop (``weights(e)``): the fused Triton, grouped and matrix forwards read
 the deltas directly and would skip the LoRA. The exception is training a 2-bit ``GridDeltaMoE`` with frozen base and
-deltas, where only the router and the LoRA train, with or without grad. That runs ``grouped_lora_moe`` on the decoded experts
-(``GridDeltaMoE._decoded``, rebuilt for the backward rather than kept). The decoded weights take no
-gradient; the LoRA is a separate low-rank branch per projection.
+deltas, where only the router and the LoRA train (``self.training`` and trainable parameters, with or without grad so a
+reentrant checkpoint's forward and recompute take the same path). That runs ``grouped_lora_moe`` on the decoded experts
+(``GridDeltaMoE._decoded``, rebuilt for the backward rather than kept). The decoded weights take no gradient; the LoRA
+is a separate low-rank branch per projection. In ``eval()`` mode the block always takes the per-expert loop so decoding
+does not unpack all experts per token; call ``cache_decoded_weights()`` to keep materialised :math:`W_b + \Delta_e`
+weights across generation steps when memory allows.
 """
 
 import math
@@ -25,6 +28,45 @@ class _ExpertLoRA:
     """Mixin (``add_expert_lora``)."""
 
     lora_scale: float
+    _cached_weights: list[tuple[Tensor, Tensor, Tensor]] | None = None
+
+    @torch.no_grad()
+    def cache_decoded_weights(self) -> None:
+        r"""Materialise and cache each delta expert's :math:`W_b + \Delta_e` for ``eval()`` generation."""
+        self._cached_weights = [
+            tuple(w.detach().clone() for w in super(_ExpertLoRA, self).weights(e))  # type: ignore[misc]
+            for e in range(self.n_delta)  # type: ignore[attr-defined]
+        ]
+
+    def clear_decoded_weights(self) -> None:
+        """Drop cached eval weights created by ``cache_decoded_weights``."""
+        self._cached_weights = None
+
+    def train(self, mode: bool = True):  # type: ignore[no-untyped-def]
+        if mode:
+            self._cached_weights = None
+        return super().train(mode)  # type: ignore[misc]
+
+    def _apply(self, fn, recurse: bool = True):  # type: ignore[no-untyped-def]
+        out = super()._apply(fn, recurse=recurse)  # type: ignore[misc]
+        if self._cached_weights is not None:
+            self._cached_weights = [tuple(fn(w) for w in ws) for ws in self._cached_weights]
+        return out
+
+    def _load_from_state_dict(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        self._cached_weights = None
+        return super()._load_from_state_dict(*args, **kwargs)  # type: ignore[misc]
+
+    def weights(self, e: int) -> tuple[Tensor, Tensor, Tensor]:
+        cached = self._cached_weights
+        if (
+            e >= 0
+            and cached is not None
+            and not self.training  # type: ignore[attr-defined]
+            and (not torch.is_grad_enabled() or self._router_only())
+        ):
+            return cached[e]
+        return super().weights(e)  # type: ignore[misc]
 
     def lora(self, p: str, e: int, x: Tensor) -> Tensor:
         """Expert e's LoRA term of projection p for inputs x, in x's dtype."""
@@ -54,11 +96,20 @@ class _ExpertLoRA:
                                  self.lora_scale)  # fmt: skip
         return y.to(x.dtype)
 
-    def _forward_auto(self, x: Tokens) -> Tokens:
-        # with or without grad: a reentrant checkpoint runs the forward under no_grad, its recompute with grad, and
-        # both must take the same path
+    def _use_decoded_lora(self, x: Tokens) -> bool:
+        # Training with trainable parameters only (with or without grad, so a reentrant checkpoint's forward and
+        # recompute take the same path); eval() and fully frozen blocks take the per-expert loop (eval() also
+        # honours cache_decoded_weights()).
         use = getattr(self, "_decodable", None)
-        if use is not None and use(x):
+        return (
+            use is not None
+            and self.training  # type: ignore[attr-defined]
+            and any(p.requires_grad for p in self.parameters())  # type: ignore[attr-defined]
+            and use(x)
+        )
+
+    def _forward_auto(self, x: Tokens) -> Tokens:
+        if self._use_decoded_lora(x):
             return self._forward_decoded(x)
         idx, r = self.route(x)  # type: ignore[attr-defined]
         out = torch.zeros_like(x)

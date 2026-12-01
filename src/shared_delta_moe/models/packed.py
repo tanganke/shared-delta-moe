@@ -125,5 +125,6 @@ class PackedDeltaMoE(DeltaMoE):
         if isinstance(m, HierDeltaMoE) != isinstance(self, HierDeltaMoE):
             raise TypeError(f"{type(self).__name__} and {type(m).__name__} route differently (flat vs two-level)")
         self.router.weight.copy_(m.router.weight)
+        self.router_norm_eps = m.router_norm_eps
         for n in PROJ:
             getattr(self, n).copy_(getattr(m, n))

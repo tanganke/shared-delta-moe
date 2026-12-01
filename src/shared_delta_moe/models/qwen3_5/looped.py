@@ -110,6 +110,7 @@ class LoopedQwen3_5TextModel(M.Qwen3_5TextModel):
             text_position_ids, position_ids = position_ids[0], position_ids[1:]
         else:
             text_position_ids = None
+        raw_mask = None if isinstance(attention_mask, dict) else attention_mask
         if not isinstance(masks := attention_mask, dict):
             mask_kwargs = {"config": self.config, "inputs_embeds": inputs_embeds, "attention_mask": attention_mask,
                            "past_key_values": past_key_values, "position_ids": text_position_ids}  # fmt: skip
@@ -138,10 +139,16 @@ class LoopedQwen3_5TextModel(M.Qwen3_5TextModel):
 
         self.loop_aux = [] if self.training else None
         aux = self.loop_aux if any(not isinstance(m, HierDeltaMoE) for m in self._loop_moes) else None
+        valid_mask = (
+            raw_mask[:, raw_mask.shape[1] - inputs_embeds.shape[1]:]
+            if aux is not None and isinstance(raw_mask, torch.Tensor) and raw_mask.ndim == 2
+            and raw_mask.shape[0] == inputs_embeds.shape[0] and raw_mask.shape[1] >= inputs_embeds.shape[1]
+            else None
+        )
         h = inputs_embeds
         for i in range(a):
             h = call(self.layers[i], h, i, self.layers[i])
-        h = loop(stack, h, self.loop_update, c["repeats"], self._loop_moes, c["routing"], aux)
+        h = loop(stack, h, self.loop_update, c["repeats"], self._loop_moes, c["routing"], aux, valid_mask)
         for i in range(b, n):
             h = call(self.layers[i], h, i, self.layers[i])
         return M.Qwen3_5ModelOutputWithPast(last_hidden_state=self.norm(h), past_key_values=past_key_values)

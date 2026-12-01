@@ -51,7 +51,7 @@ without LoRA.
   is wrapped in `keep_routing`, so its recompute during backward routes as its round did: later rounds replay round
   0's routing under fixed routing, and `ops.replay` keeps round 0's own picks. (One checkpoint around the whole loop
   ran out of memory on an H200 for an 18.8k-token Qwen3.8-27B row.)
-- **Training mode.** `model.model.loop_aux` holds the balance losses of the last forward; read it before backward.
+- **Training mode.** `model.model.loop_aux` holds the balance losses of the last forward (masked by 2D `attention_mask` when present; checkpoint recomputes do not append again).
 - **Saving.** Save the adapters (`loop_update`, routers, LoRA) as a state dict. No `from_pretrained` path builds the
   loop, and no vLLM path exists yet.
 
@@ -70,12 +70,13 @@ weights would round small updates away.
 - **Zero experts.** A zero expert (the base alone) gets no LoRA. To give the base its own LoRA, store it as an
   all-zero delta.
 - **Forward path.** With LoRA, the block runs the materialised per-expert loop on `weights(e)`. The fused Triton,
-  grouped and matrix forwards read the deltas directly, so they would skip the LoRA. The exception is a 2-bit
-  `GridDeltaMoE` on CUDA whose base and grids are frozen (only the router and the LoRA train). It decodes every
-  expert's $W_b + \Delta_e$ (`GridDeltaMoE._decoded`) and runs `lora.grouped_lora_moe`: grouped GEMMs over the
-  routed pairs, plus each projection's LoRA as a separate low-rank branch in the LoRA's dtype. The decoded weights
-  take no gradient. This path runs with or without grad, because a reentrant checkpoint's forward has no grad and
-  its recompute must take the same path. `tests/test_lora_grouped.py` checks it against the per-expert loop,
+  grouped and matrix forwards read the deltas directly, so they would skip the LoRA. The exception is training a 2-bit
+  `GridDeltaMoE` on CUDA whose base and grids are frozen (`self.training` and only the router / LoRA require grad).
+  It decodes every expert's $W_b + \Delta_e$ (`GridDeltaMoE._decoded`) and runs `lora.grouped_lora_moe`: grouped GEMMs
+  over the routed pairs, plus each projection's LoRA as a separate low-rank branch in the LoRA's dtype. The decoded
+  weights take no gradient. During training this path runs with or without grad, so a reentrant checkpoint's forward
+  and recompute take the same path; in `eval()` mode it falls back to the per-expert loop so generation only unpacks
+  the routed experts (or reuses materialised $W_b + \Delta_e$ after `cache_decoded_weights()`). `tests/test_lora_grouped.py` checks it against the per-expert loop,
   forward and gradients.
 Step time of M3_fixed (Qwen3.8-27B, layers 28-31 looped 3 times, 4 experts with r16 LoRA, top-2, fixed routing)
 on one H200, one row, gradient checkpointing:

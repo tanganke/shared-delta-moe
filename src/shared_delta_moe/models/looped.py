@@ -67,11 +67,16 @@ class LoopUpdate(nn.Module):
 
 
 class _Routes:
-    def __init__(self, fixed: bool, aux: list | None) -> None:
-        self.fixed, self.aux, self.replay, self.saved = fixed, aux, False, {}
+    def __init__(self, fixed: bool, aux: list[Tensor] | None, valid_mask: Tensor | None = None) -> None:
+        self.fixed = fixed
+        self.aux = aux
+        self.valid_mask = valid_mask
+        self.replay = False
+        self.recompute = False
+        self.saved: dict[tuple[int, int], tuple[Tensor, Tensor]] = {}
 
 
-def balance_loss(moe: DeltaMoE, x: Tensor, idx: Tensor) -> Tensor:
+def balance_loss(moe: DeltaMoE, x: Tensor, idx: Tensor, valid_mask: Tensor | None = None) -> Tensor:
     r"""Switch balance loss of one routing call, :math:`E \sum_e f_e P_e` over the router's E rows (f: share of
     slots, stop-gradient; P: mean softmax). Flat DeltaMoE routers only (a HierDeltaMoE's rows are not its experts).
 
@@ -79,14 +84,24 @@ def balance_loss(moe: DeltaMoE, x: Tensor, idx: Tensor) -> Tensor:
         moe: The block.
         x: (T, H) its input.
         idx: (T, K) the router indices ``topk`` picked.
+        valid_mask: Optional (...,) mask (1 = real token, 0 = padding); padded tokens are excluded when given.
 
     Returns:
         Scalar, float32; 1 when balanced.
     """
     assert not isinstance(moe, HierDeltaMoE), "balance_loss: flat routers only"
-    p = moe.router(x.to(moe.router.weight.dtype)).softmax(-1, dtype=torch.float)
-    f = F.one_hot(idx, p.shape[-1]).float().mean(1).mean(0)
-    return p.shape[-1] * (f.detach() * p.mean(0)).sum()
+    p = moe.router(moe._router_input(x)).softmax(-1, dtype=torch.float)
+    oh = F.one_hot(idx, p.shape[-1]).float().mean(1)
+    if valid_mask is None:
+        f = oh.mean(0)
+        avg = p.mean(0)
+    else:
+        w = valid_mask.reshape(-1).ne(0).to(dtype=torch.float, device=x.device)
+        assert w.shape[0] == p.shape[0], f"valid_mask length {w.shape[0]} != tokens {p.shape[0]}"
+        denom = w.sum().clamp_min(1.0)
+        f = (oh * w[:, None]).sum(0) / denom
+        avg = (p * w[:, None]).sum(0) / denom
+    return p.shape[-1] * (f.detach() * avg).sum()
 
 
 class _LoopRouting:
@@ -102,10 +117,12 @@ class _LoopRouting:
         if s.replay:
             return s.saved[key]
         out = super().topk(x, router)  # type: ignore[misc]
-        if s.fixed:
+        if s.fixed and not s.recompute:
             s.saved[key] = out
         if s.aux is not None and router is None:
-            s.aux.append(balance_loss(self, x, out[0]))  # type: ignore[arg-type]
+            b = balance_loss(self, x, out[0], s.valid_mask)  # type: ignore[arg-type]
+            if not s.recompute:
+                s.aux.append(b)
         return out
 
 
@@ -146,16 +163,21 @@ def keep_routing(fn: Callable[..., Any], moes: Iterable[Any]) -> Callable[..., A
     if s is None:
         return fn
     replay = s.replay
+    ran = False
 
     def run(*args: Any, **kwargs: Any) -> Any:
-        prev, was = [m._loop_routes for m in moes], s.replay
+        nonlocal ran
+        recompute = ran
+        ran = True
+        prev, was_replay, was_recompute = [m._loop_routes for m in moes], s.replay, s.recompute
         for m in moes:
             m._loop_routes = s
         s.replay = replay
+        s.recompute = was_recompute or recompute
         try:
             return fn(*args, **kwargs)
         finally:
-            s.replay = was
+            s.replay, s.recompute = was_replay, was_recompute
             for m, p in zip(moes, prev):
                 m._loop_routes = p
 
@@ -163,7 +185,8 @@ def keep_routing(fn: Callable[..., Any], moes: Iterable[Any]) -> Callable[..., A
 
 
 def loop(stack: Callable[[Tensor, int], Tensor], x: Tensor, update: LoopUpdate | None, repeats: int,
-         moes: Iterable[Any] = (), routing: str = "fixed", aux: list | None = None) -> Tensor:  # fmt: skip
+         moes: Iterable[Any] = (), routing: str = "fixed", aux: list[Tensor] | None = None,
+         valid_mask: Tensor | None = None) -> Tensor:  # fmt: skip
     """Run ``stack`` ``repeats`` times on ``x`` as the module docstring says.
 
     Args:
@@ -173,8 +196,9 @@ def loop(stack: Callable[[Tensor, int], Tensor], x: Tensor, update: LoopUpdate |
         repeats: Rounds, >= 1.
         moes: The ``loopable`` MoE blocks of the stack.
         routing: ``"fixed"`` or ``"dynamic"``.
-        aux: A list to append the balance loss of every routing call to (fixed: round 0 only); None = none. Read it
-            before backward: checkpoint recomputes append again.
+        aux: A list to append the balance loss of every routing call to (fixed: round 0 only); None = none. Checkpoint
+            recomputes during backward do not append again.
+        valid_mask: Optional mask (1 = real token, 0 = padding) forwarded to ``balance_loss``.
 
     Returns:
         The state after the last round.
@@ -182,7 +206,7 @@ def loop(stack: Callable[[Tensor, int], Tensor], x: Tensor, update: LoopUpdate |
     assert routing in ROUTINGS and repeats >= 1 and (update is not None or repeats == 1)
     moes = list(moes)
     assert all(isinstance(m, _LoopRouting) for m in moes), "loopable(moe) first"
-    s = _Routes(routing == "fixed", aux)
+    s = _Routes(routing == "fixed", aux, valid_mask)
     for m in moes:
         m._loop_routes = s
     try:

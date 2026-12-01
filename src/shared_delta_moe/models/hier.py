@@ -144,7 +144,9 @@ class HierDeltaMoE(DeltaMoE):
             for e, z in zip(self.group_sizes, self.group_zeros):
                 groups.append([self.weights(j) for j in range(d, d + e)] + [self.weights(-1)] * z)
                 d += e
-            return HierMoE.from_experts(groups, self.router.weight, self.k1, self.group_top_k)
+            out = HierMoE.from_experts(groups, self.router.weight, self.k1, self.group_top_k)
+            out.router_norm_eps = self.router_norm_eps
+            return out
 
     def topk(self, x: Tokens, router: nn.Module | None = None) -> tuple[Tensor, Tensor]:
         r"""Route tokens to the flattened DeltaMoE slots.
@@ -164,7 +166,7 @@ class HierDeltaMoE(DeltaMoE):
             return forced_slots(x, self._forced_index(), self.top_k)
         col, delta, pad = self._tables(x.device)
         router = self.router if router is None else router
-        logits = router(x.to(router.weight.dtype))
+        logits = router(self._router_input(x, router))
         pick = replay(router, logits, lambda: hier_topk(logits.detach(), col, pad, self.k1, self.group_top_k)[:2])
         gi, pj, w = hier_topk(logits, col, pad, self.k1, self.group_top_k, pick)
         e = delta[gi[..., None], pj].flatten(1)  # T S*k1

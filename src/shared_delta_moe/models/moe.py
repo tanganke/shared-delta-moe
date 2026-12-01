@@ -84,6 +84,16 @@ class MoE(nn.Module):
         m = cls(gate.shape[1], gate.shape[0], len(experts), top_k, gate.device, gate.dtype)
         return m._fill(experts, router)
 
+    router_norm_eps: float | None = None
+
+    def _router_input(self, x: Tokens) -> Tensor:
+        dtype = self.router.weight.dtype
+        if self.router_norm_eps is None:
+            return x.to(dtype)
+        assert self.router_norm_eps > 0, f"router_norm_eps must be positive, got {self.router_norm_eps}"
+        f = x.float()
+        return (f * torch.rsqrt(f.square().mean(-1, keepdim=True) + self.router_norm_eps)).to(dtype)
+
     def topk(self, x: Tokens) -> tuple[Tensor, Tensor]:
         """Route tokens as ``DeltaMoE.topk``: float32 softmax, top-k, renormalised.
 
@@ -93,7 +103,7 @@ class MoE(nn.Module):
         Returns:
             (idx, r): idx (T, K) int64 expert index per slot; r (T, K) float32 weights, rows summing to 1.
         """
-        return softmax_topk(self.router(x), self.top_k)
+        return softmax_topk(self.router(self._router_input(x)), self.top_k)
 
     def _forward_loop(self, x: Tokens) -> Tokens:
         """Loop over the routed experts, one MLP on the rows routed to each."""
@@ -280,5 +290,5 @@ class HierMoE(MoE):
             (idx, w), both (T, ``top_k``): idx the int64 expert index per slot, w the float32 slot weight.
         """
         col, _, pad = self._tables(x.device)
-        gi, pj, w = hier_topk(self.router(x), col, pad, self.k1, self.group_top_k)
+        gi, pj, w = hier_topk(self.router(self._router_input(x)), col, pad, self.k1, self.group_top_k)
         return col[gi[..., None], pj].flatten(1), w

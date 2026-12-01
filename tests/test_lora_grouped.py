@@ -86,3 +86,82 @@ def test_grid_decoded_matches_materialised(z):
     assert rel(y, y0) < 1e-2 and rel(gx, gx0) < 2e-2, (rel(y, y0), rel(gx, gx0))
     for n in gp0:
         assert rel(gp[n], gp0[n]) < 5e-2, (n, rel(gp[n], gp0[n]))
+    m.eval()
+    m.requires_grad_(False)
+    assert not m._use_decoded_lora(x), "eval() must not decode all experts via grouped path"
+    with torch.no_grad():
+        ye = m(x)
+        m.cache_decoded_weights()
+        m._decoded = lambda: (_ for _ in ()).throw(AssertionError("_decoded called in eval"))
+        m._unpack = lambda *a, **k: (_ for _ in ()).throw(AssertionError("_unpack called with cache"))
+        yc = m(x)
+    assert torch.equal(yc, ye)
+    assert rel(yc, y) < 1e-2
+
+
+@pytest.mark.parametrize("z", [0, 1])
+def test_eval_skips_decoded_and_caches_weights_cpu(z):
+    m = lora_moe(torch.float32, "cpu", grid=True, z=z)
+    x = torch.randn(16, H)
+    # Force _decodable=True to test dispatch logic without CUDA/Triton.
+    m._decodable = lambda _: True
+    assert m._use_decoded_lora(x)
+    with torch.no_grad():
+        assert m._use_decoded_lora(x)  # reentrant checkpoint forward during training
+
+    m.eval()
+    assert not m._use_decoded_lora(x)
+    m.train()
+    m.requires_grad_(False)
+    assert not m._use_decoded_lora(x)
+
+    m.eval()
+    with torch.no_grad():
+        want = m(x)
+        m.cache_decoded_weights()
+        assert "_cached_weights" not in m.state_dict()
+        orig_unpack = m._unpack
+        m._unpack = lambda *a, **k: (_ for _ in ()).throw(AssertionError("_unpack called while cached"))
+        got = m(x)
+    assert torch.equal(got, want)
+
+    # _apply (.to) transforms cached tensors without device/dtype mismatch.
+    m64 = copy.deepcopy(m).to(torch.float64)
+    with torch.no_grad():
+        got64 = m64(x.double())
+    torch.testing.assert_close(got64.float(), want, atol=1e-5, rtol=1e-5)
+
+    # load_state_dict invalidates the cache; refreshing cache after mutating weights picks up the new weights.
+    m._unpack = orig_unpack
+    sd = {k: v.clone() for k, v in m.state_dict().items()}
+    sd["gate"] = sd["gate"] + 0.5
+    m.load_state_dict(sd)
+    assert m._cached_weights is None
+    with torch.no_grad():
+        want_new = m(x)
+        m.cache_decoded_weights()
+        prev_w = m.weights(0)[0].clone()
+        m.gate.add_(0.25)
+        m.cache_decoded_weights()  # second call must refresh from underlying weights, not stale cache
+        want_refreshed = super(_ExpertLoRA, m).weights(0)[0]
+        assert torch.equal(m.weights(0)[0], want_refreshed)
+        torch.testing.assert_close(m.weights(0)[0], prev_w + 0.25, atol=1e-6, rtol=1e-6)
+        assert not torch.equal(want_new, want)
+
+    # eval() with grad enabled and trainable base must not silently drop base gradients.
+    m.gate.requires_grad_(True)
+    m.gate.grad = None
+    m(x).sum().backward()
+    assert m.gate.grad is not None and m.gate.grad.abs().sum() > 0
+
+    # train(True) clears the cache so VRAM is freed and training reads live weights.
+    m.gate.requires_grad_(False)
+    m.train()
+    assert m._cached_weights is None
+    m._decodable = lambda _: False
+    called = []
+    m._unpack = lambda name, e: (called.append((name, e)), orig_unpack(name, e))[1]
+    _ = m(x)
+    assert called, "train() must not read detached eval cache"
+    m.clear_decoded_weights()
+    assert m._cached_weights is None

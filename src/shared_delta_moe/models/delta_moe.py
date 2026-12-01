@@ -145,6 +145,7 @@ class DeltaMoE(nn.Module):
     triton_train: bool = False
     remat: bool = True  # recompute W_b + Delta_e in the materialised backward (_mlp_remat)
     force: Any = None  # inference: route every token to one expert (topk; force_route): router index, Hier (g, e)
+    router_norm_eps: float | None = None  # optional unit-RMS norm on router input (MoL); None = raw x
     gate: nn.Parameter  # I H
     up: nn.Parameter  # I H
     down: nn.Parameter  # H I
@@ -250,7 +251,9 @@ class DeltaMoE(nn.Module):
         """
         with torch.no_grad():
             experts = [self.weights(e) for e in range(self.n_delta)] + [self.weights(-1)] * self.num_zero_experts
-            return MoE.from_experts(experts, self.router.weight, self.top_k)
+            out = MoE.from_experts(experts, self.router.weight, self.top_k)
+            out.router_norm_eps = self.router_norm_eps
+            return out
 
     def topk(self, x: Tokens, router: nn.Module | None = None) -> tuple[Tensor, Tensor]:
         """Route tokens: top-k router indices and their renormalised weights.
@@ -271,9 +274,19 @@ class DeltaMoE(nn.Module):
         if self.force is not None:
             return forced_slots(x, self._forced_index(), self.top_k)
         router = self.router if router is None else router
-        logits = router(x.to(router.weight.dtype))  # an fp32 router (trained in full precision) on bf16 x
+        logits = router(self._router_input(x, router))  # an fp32 router (trained in full precision) on bf16 x
         pick = replay(router, logits, lambda: softmax_topk(logits.detach(), self.top_k)[0])
         return softmax_topk(logits, self.top_k, pick)
+
+    def _router_input(self, x: Tokens, router: nn.Module | None = None) -> Tensor:
+        """Input to ``router`` (``self.router`` if None), optionally RMS-normalised when ``router_norm_eps`` is set."""
+        r = self.router if router is None else router
+        dtype = r.weight.dtype  # type: ignore[union-attr]
+        if self.router_norm_eps is None:
+            return x.to(dtype)  # type: ignore[arg-type]
+        assert self.router_norm_eps > 0, f"router_norm_eps must be positive, got {self.router_norm_eps}"
+        f = x.float()
+        return (f * torch.rsqrt(f.square().mean(-1, keepdim=True) + self.router_norm_eps)).to(dtype)  # type: ignore[arg-type]
 
     def _forced_index(self) -> int:
         """``topk``'s index for ``force``: the router index itself (>= ``n_delta``: a zero expert)."""

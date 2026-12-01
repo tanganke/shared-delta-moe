@@ -125,8 +125,10 @@ def test_checkpoint_gradients(routing):
             m.gradient_checkpointing_enable()
         m.zero_grad()
         loss = m(x, labels=x).loss + 0.01 * torch.stack(m.model.loop_aux).mean()
-        assert len(m.model.loop_aux) == SIZE * (1 if routing == "fixed" else 3)
+        expected_aux = SIZE * (1 if routing == "fixed" else 3)
+        assert len(m.model.loop_aux) == expected_aux
         loss.backward()
+        assert len(m.model.loop_aux) == expected_aux  # checkpoint recompute does not append again
         res.append((loss.detach(), {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}))
     torch.testing.assert_close(res[0][0], res[1][0])
     assert res[0][1].keys() == res[1][1].keys()
@@ -169,3 +171,152 @@ def test_expert_lora(grid):
     torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-4)
     got.sum().backward()
     assert m.lora_b_up.grad.abs().sum() > 0 and m.router.weight.grad.abs().sum() > 0
+
+
+def test_checkpoint_retain_graph_and_nested_keep_routing():
+    from shared_delta_moe.models.looped import keep_routing, loop, loopable
+
+    m = loop_layers(tiny(lora=True), START, SIZE, 3, "fixed")
+    perturb(m)
+    m.train()
+    m.gradient_checkpointing_enable()
+    x = torch.randint(0, 128, (2, 10))
+    loss = m(x, labels=x).loss + 0.01 * torch.stack(m.model.loop_aux).mean()
+    loss.backward(retain_graph=True)
+    assert len(m.model.loop_aux) == SIZE
+    loss.backward()
+    assert len(m.model.loop_aux) == SIZE
+
+    # Nested keep_routing preserves outer recompute=True.
+    b = loopable(moe(0))
+    aux: list[torch.Tensor] = []
+
+    def stack(h: torch.Tensor, r: int) -> torch.Tensor:
+        def outer(z: torch.Tensor) -> torch.Tensor:
+            return keep_routing(lambda u: b(u), [b])(z)
+        return torch.utils.checkpoint.checkpoint(keep_routing(outer, [b]), h, use_reentrant=False)
+
+    inp = torch.randn(6, H, requires_grad=True)
+    y = loop(stack, inp, None, 1, [b], "fixed", aux)
+    assert len(aux) == 1
+    (y.sum() + aux[0]).backward()
+    assert len(aux) == 1
+
+
+def test_balance_loss_valid_mask():
+    from shared_delta_moe.models.looped import balance_loss
+
+    # Direct balance_loss masking: left/right padding, bool mask, packed doc-ID mask, and router gradient parity.
+    b = moe(0)
+    x_real = torch.randn(6, H)
+    b.zero_grad()
+    idx_real, _ = b.topk(x_real)
+    want = balance_loss(b, x_real, idx_real)
+    want.backward()
+    want_grad = b.router.weight.grad.clone()
+
+    pad = torch.randn(4, H) * 50.0
+    for xs, mask in [
+        (torch.cat([x_real, pad], dim=0), torch.tensor([1] * 6 + [0] * 4)),
+        (torch.cat([pad, x_real], dim=0), torch.tensor([0] * 4 + [1] * 6)),
+        (torch.cat([x_real, pad], dim=0), torch.tensor([True] * 6 + [False] * 4)),
+        (torch.cat([x_real, pad], dim=0), torch.tensor([1, 1, 2, 2, 3, 3, 0, 0, 0, 0])),
+    ]:
+        b.zero_grad()
+        idx, _ = b.topk(xs)
+        got = balance_loss(b, xs, idx, valid_mask=mask)
+        torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+        got.backward()
+        torch.testing.assert_close(b.router.weight.grad, want_grad, atol=1e-5, rtol=1e-5)
+
+    # All-zero mask: finite 0 loss and finite zero gradient.
+    b.zero_grad()
+    idx0, _ = b.topk(pad)
+    zloss = balance_loss(b, pad, idx0, valid_mask=torch.zeros(4, dtype=torch.long))
+    assert zloss.item() == 0.0 and torch.isfinite(zloss)
+    zloss.backward()
+    assert torch.isfinite(b.router.weight.grad).all() and b.router.weight.grad.abs().sum() == 0
+
+    # End-to-end through LoopedQwen3_5TextModel with right-padding attention_mask and checkpointing.
+    m = loop_layers(tiny(lora=True), START, SIZE, 3, "fixed")
+    perturb(m)
+    m.train()
+    m.gradient_checkpointing_enable()
+    x1 = torch.randint(1, 128, (1, 8))
+    out1 = m(x1)
+    aux_unpadded = torch.stack(m.model.loop_aux).detach().clone()
+    (out1.logits.sum() + torch.stack(m.model.loop_aux).mean()).backward()
+    g1 = m.model.layers[START].mlp.router.weight.grad.clone()
+
+    m.zero_grad()
+    x2 = torch.cat([x1, torch.zeros((1, 4), dtype=torch.long)], dim=1)
+    mask2 = torch.tensor([[1] * 8 + [0] * 4], dtype=torch.long)
+    out2 = m(x2, attention_mask=mask2)
+    aux_padded = torch.stack(m.model.loop_aux).detach().clone()
+    torch.testing.assert_close(aux_padded, aux_unpadded, atol=1e-5, rtol=1e-5)
+    (out2.logits[:, :8].sum() + torch.stack(m.model.loop_aux).mean()).backward()
+    assert len(m.model.loop_aux) == SIZE
+    torch.testing.assert_close(m.model.layers[START].mlp.router.weight.grad, g1, atol=1e-4, rtol=1e-4)
+
+
+def test_router_norm_eps():
+    from shared_delta_moe import HierDeltaMoE
+    from shared_delta_moe.models.looped import balance_loss
+
+    eps = 1e-6
+    b_norm = moe(0)
+    b_raw = copy.deepcopy(b_norm)
+    b_norm.router_norm_eps = eps
+
+    x0 = torch.randn(12, H) * 7.0
+    x_n = x0.clone().requires_grad_()
+    x_r = x0.clone().requires_grad_()
+    x_unit = (x_r.float() * torch.rsqrt(x_r.float().square().mean(-1, keepdim=True) + eps)).to(x_r.dtype)
+
+    idx_n, w_n = b_norm.topk(x_n)
+    idx_r, w_r = b_raw.topk(x_unit)
+    assert torch.equal(idx_n, idx_r)
+    torch.testing.assert_close(w_n, w_r, atol=1e-6, rtol=1e-6)
+
+    aux_n = balance_loss(b_norm, x_n, idx_n)
+    aux_r = balance_loss(b_raw, x_unit, idx_r)
+    torch.testing.assert_close(aux_n, aux_r, atol=1e-6, rtol=1e-6)
+    (w_n.sum() + aux_n).backward()
+    (w_r.sum() + aux_r).backward()
+    torch.testing.assert_close(x_n.grad, x_r.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b_norm.router.weight.grad, b_raw.router.weight.grad, atol=1e-5, rtol=1e-5)
+
+    # All-zero token stays finite (both forward and backward), and bf16 x + fp32 router works.
+    xz = torch.zeros(4, H, requires_grad=True)
+    _, wz = b_norm.topk(xz)
+    assert torch.isfinite(wz).all()
+    wz.sum().backward()
+    assert torch.isfinite(xz.grad).all()
+
+    b_bf16 = copy.deepcopy(b_norm).to(torch.bfloat16)
+    b_bf16.router.float()
+    _, w_bf16 = b_bf16.topk(x0.to(torch.bfloat16))
+    assert torch.isfinite(w_bf16).all()
+
+    # Preserved by GridDeltaMoE.from_delta_moe and to_moe()
+    g_norm = GridDeltaMoE.from_delta_moe(b_norm, levels=4, group=16)
+    assert g_norm.router_norm_eps == eps
+    assert torch.equal(g_norm.topk(x0)[0], idx_n)
+    plain = b_norm.to_moe()
+    assert plain.router_norm_eps == eps
+    torch.testing.assert_close(plain(x0), b_norm(x0), atol=1e-5, rtol=1e-5)
+
+    # HierDeltaMoE and HierMoE use the same _router_input helper and preserve router_norm_eps
+    torch.manual_seed(2)
+    hm_norm = HierDeltaMoE(H, I, [2, 1], [1, 0], top_k=1, group_top_k=1, dtype=torch.float32)
+    for p in hm_norm.parameters():
+        torch.nn.init.normal_(p, std=0.1)
+    hm_raw = copy.deepcopy(hm_norm)
+    hm_norm.router_norm_eps = eps
+    hi_n, hw_n = hm_norm.topk(x0)
+    hi_r, hw_r = hm_raw.topk(x_unit.detach())
+    assert torch.equal(hi_n, hi_r)
+    torch.testing.assert_close(hw_n, hw_r, atol=1e-6, rtol=1e-6)
+    hplain = hm_norm.to_moe()
+    assert hplain.router_norm_eps == eps
+    torch.testing.assert_close(hplain(x0), hm_norm(x0), atol=1e-5, rtol=1e-5)
