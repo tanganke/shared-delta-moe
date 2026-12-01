@@ -118,8 +118,12 @@ class LoopedQwen3_5TextModel(M.Qwen3_5TextModel):
         if not isinstance(masks := attention_mask, dict):
             mask_kwargs = {"config": self.config, "inputs_embeds": inputs_embeds, "attention_mask": attention_mask,
                            "past_key_values": past_key_values, "position_ids": text_position_ids}  # fmt: skip
-            masks = {"full_attention": M.create_causal_mask(**mask_kwargs),
-                     "linear_attention": M.create_recurrent_attention_mask(**mask_kwargs)}  # fmt: skip
+            lin_mask = (
+                M.create_recurrent_attention_mask(**mask_kwargs)
+                if hasattr(M, "create_recurrent_attention_mask")
+                else self._update_linear_attn_mask(attention_mask, past_key_values)
+            )
+            masks = {"full_attention": M.create_causal_mask(**mask_kwargs), "linear_attention": lin_mask}
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         c, n = self.config.loop, self.config.num_hidden_layers
         a, b = c["start"], c["start"] + c["size"]
