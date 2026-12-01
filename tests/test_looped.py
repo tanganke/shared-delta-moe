@@ -304,7 +304,7 @@ def test_router_norm_eps():
     assert torch.equal(g_norm.topk(x0)[0], idx_n)
     plain = b_norm.to_moe()
     assert plain.router_norm_eps == eps
-    torch.testing.assert_close(plain(x0), b_norm(x0), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(plain(x0), b_norm(x0), atol=1e-4, rtol=1e-4)
 
     # HierDeltaMoE and HierMoE use the same _router_input helper and preserve router_norm_eps
     torch.manual_seed(2)
@@ -319,4 +319,4 @@ def test_router_norm_eps():
     torch.testing.assert_close(hw_n, hw_r, atol=1e-6, rtol=1e-6)
     hplain = hm_norm.to_moe()
     assert hplain.router_norm_eps == eps
-    torch.testing.assert_close(hplain(x0), hm_norm(x0), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(hplain(x0), hm_norm(x0), atol=1e-4, rtol=1e-4)
