@@ -39,6 +39,17 @@ def _alias(layer: nn.Module, slot: int) -> nn.Module:
     return new
 
 
+def _sync_alias_training(aliases: list[list[nn.Module]], mode: bool) -> None:
+    """Keep shallow-copied alias layers and their attention modules in sync with ``model.train(mode)``."""
+    for round_layers in aliases:
+        for alias in round_layers:
+            alias.training = mode
+            for name in ("linear_attn", "self_attn"):
+                mod = alias._modules.get(name)
+                if mod is not None:
+                    mod.training = mode
+
+
 def text_model(model: nn.Module) -> M.Qwen3_5TextModel:
     """The ``Qwen3_5TextModel`` inside ``model`` (or model itself)."""
     if isinstance(model, M.Qwen3_5TextModel):
@@ -90,6 +101,11 @@ def loop_layers(model: nn.Module, start: int, size: int, repeats: int, routing: 
 
 class LoopedQwen3_5TextModel(M.Qwen3_5TextModel):
     """``Qwen3_5TextModel`` whose forward runs the loop of ``config.loop`` (made by ``loop_layers``)."""
+
+    def train(self, mode: bool = True) -> "LoopedQwen3_5TextModel":
+        super().train(mode)
+        _sync_alias_training(self.__dict__.get("_loop_aliases", []), mode)
+        return self
 
     @M.merge_with_config_defaults
     @M.capture_outputs

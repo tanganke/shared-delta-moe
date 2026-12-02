@@ -22,6 +22,7 @@ guide/delta-formats
 guide/qwen3_5
 guide/routed-deltas
 guide/looped
+guide/mor
 guide/vllm
 guide/training
 guide/router-training
