@@ -278,6 +278,8 @@ class TokenChoiceRouter(nn.Module):
         z_loss: bool = True,
         gating: str = "weighted",
         residual: bool = True,
+        anchor_residual: bool = False,
+        residual_scale_init: float = 0.02,
         bias: bool = False,
         router_norm_eps: float | None = None,
         bias_update_rate: float = 0.001,
@@ -303,6 +305,8 @@ class TokenChoiceRouter(nn.Module):
         self.use_z_loss = z_loss
         self.gating = gating
         self.residual = residual
+        self.anchor_residual = bool(anchor_residual)
+        self.residual_scale_init = float(residual_scale_init)
         self.router_norm_eps = router_norm_eps
         self.bias_update_rate = float(bias_update_rate)
 
@@ -327,6 +331,13 @@ class TokenChoiceRouter(nn.Module):
             self.register_buffer("router_bias", torch.zeros(num_recursions, dtype=torch.float32, device=device))
         else:
             self.register_buffer("router_bias", None)
+
+        if self.anchor_residual and num_recursions > 1:
+            self.residual_scales: nn.Parameter | None = nn.Parameter(
+                torch.full((num_recursions - 1,), self.residual_scale_init, dtype=torch.float32, device=device)
+            )
+        else:
+            self.register_parameter("residual_scales", None)
 
     def _apply(self, fn: Any, recurse: bool = True) -> "TokenChoiceRouter":
         super()._apply(fn, recurse=recurse)
@@ -960,18 +971,34 @@ def token_choice_loop_full_context(
     weighted = router.gating == "weighted"
     residual = router.residual
 
-    final_x = x.clone() if residual else torch.zeros_like(x)
-    cur_x = x
-    for r in range(router.num_recursions):
-        y_r = stack(cur_x, r)
-        exiting = (depths == r).unsqueeze(-1)
-        exit_val = (y_r.float() * weights).to(x.dtype) if weighted else y_r.to(x.dtype)
-        if residual:
-            exit_val = x + exit_val
-        final_x = torch.where(exiting, exit_val, final_x)
-        if r + 1 < router.num_recursions:
-            cont = (depths > r).unsqueeze(-1)
-            cur_x = torch.where(cont, y_r.to(x.dtype), cur_x)
+    if router.anchor_residual:
+        h_0 = stack(x, 0).to(x.dtype)
+        final_x = h_0
+        cur_x = h_0
+        scales = router.residual_scales
+        for r in range(1, router.num_recursions):
+            y_r = stack(cur_x, r).to(x.dtype)
+            delta = y_r.float() - cur_x.float()
+            assert scales is not None
+            s_r = scales[r - 1].float()
+            step_delta = (delta * weights * s_r) if weighted else (delta * s_r)
+            nxt = (cur_x.float() + step_delta).to(x.dtype)
+            active = (depths >= r).unsqueeze(-1)
+            cur_x = torch.where(active, nxt, cur_x)
+            final_x = torch.where(active, nxt, final_x)
+    else:
+        final_x = x.clone() if residual else torch.zeros_like(x)
+        cur_x = x
+        for r in range(router.num_recursions):
+            y_r = stack(cur_x, r)
+            exiting = (depths == r).unsqueeze(-1)
+            exit_val = (y_r.float() * weights).to(x.dtype) if weighted else y_r.to(x.dtype)
+            if residual:
+                exit_val = x + exit_val
+            final_x = torch.where(exiting, exit_val, final_x)
+            if r + 1 < router.num_recursions:
+                cont = (depths > r).unsqueeze(-1)
+                cur_x = torch.where(cont, y_r.to(x.dtype), cur_x)
 
     return TokenChoiceOutput(hidden_states=final_x, route=route)
 

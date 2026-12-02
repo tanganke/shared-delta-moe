@@ -964,3 +964,27 @@ def test_triton_unweighted_no_spurious_grad_and_float64_mask():
         got = fused_pack_4d_mask(m4, gs, ab)
         want = _pack_4d_mask_pytorch(m4, gs, ab)
         assert torch.equal(got, want)
+
+
+def test_anchor_residual_zero_init_identity_and_grads() -> None:
+    from shared_delta_moe.models.mor import TokenChoiceRouter, token_choice_loop_full_context
+
+    torch.manual_seed(0)
+    B, L, H = 2, 12, 32
+    x = torch.randn(B, L, H)
+    layer = nn.Sequential(nn.Linear(H, H), nn.SiLU(), nn.Linear(H, H))
+    stack = lambda h, r: h + 0.1 * layer(h)
+
+    r0 = TokenChoiceRouter(H, 3, alpha=3.0, anchor_residual=True, residual_scale_init=0.0)
+    out0 = token_choice_loop_full_context(stack, x, r0, backend="pytorch")
+    base_y = stack(x, 0)
+    assert torch.allclose(out0.hidden_states, base_y, atol=1e-6)
+
+    r1 = TokenChoiceRouter(H, 3, alpha=3.0, anchor_residual=True, residual_scale_init=0.02)
+    out1 = token_choice_loop_full_context(stack, x, r1, backend="pytorch")
+    loss = out1.hidden_states.pow(2).mean() + 0.05 * out1.route.balancing_loss
+    loss.backward()
+    assert r1.residual_scales is not None and r1.residual_scales.grad is not None
+    assert r1.residual_scales.grad.abs().sum().item() > 0.0
+    assert isinstance(r1.net, nn.Linear)
+    assert r1.net.weight.grad is not None and r1.net.weight.grad.abs().sum().item() > 0.0

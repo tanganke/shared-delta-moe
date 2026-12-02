@@ -498,6 +498,8 @@ def _setup_vllm_mor(model: Any, vllm_config: Any, prefix: str) -> None:
         z_loss=False,
         gating=str(c.get("gating", "weighted")),
         residual=bool(c.get("residual", True)),
+        anchor_residual=bool(c.get("anchor_residual", False)),
+        residual_scale_init=float(c.get("residual_scale_init", 0.02)),
         router_norm_eps=c.get("router_norm_eps"),
         device=dev,
         dtype=torch.float32,
@@ -599,18 +601,34 @@ def _run_vllm_mor(
         return hs if res is None else (hs + res)
 
     aliases = model._mor_aliases
-    final_x = x0.clone() if use_res else torch.zeros_like(x0)
-    cur_x = x0
-    for r in range(num_recursions):
-        y_r = run_stack(cur_x, aliases[r])
-        exiting = (depths == r).unsqueeze(-1)
-        exit_val = (y_r.float() * w_col).to(x0.dtype) if weighted else y_r.to(x0.dtype)
-        if use_res:
-            exit_val = x0 + exit_val
-        final_x = torch.where(exiting, exit_val, final_x)
-        if r + 1 < num_recursions:
-            cont = (depths > r).unsqueeze(-1)
-            cur_x = torch.where(cont, y_r.to(x0.dtype), cur_x)
+    if router.anchor_residual:
+        h_0 = run_stack(x0, aliases[0]).to(x0.dtype)
+        final_x = h_0
+        cur_x = h_0
+        scales = router.residual_scales
+        for r in range(1, num_recursions):
+            y_r = run_stack(cur_x, aliases[r]).to(x0.dtype)
+            delta = y_r.float() - cur_x.float()
+            assert scales is not None
+            s_r = scales[r - 1].float()
+            step_delta = (delta * w_col * s_r) if weighted else (delta * s_r)
+            nxt = (cur_x.float() + step_delta).to(x0.dtype)
+            active = (depths >= r).unsqueeze(-1)
+            cur_x = torch.where(active, nxt, cur_x)
+            final_x = torch.where(active, nxt, final_x)
+    else:
+        final_x = x0.clone() if use_res else torch.zeros_like(x0)
+        cur_x = x0
+        for r in range(num_recursions):
+            y_r = run_stack(cur_x, aliases[r])
+            exiting = (depths == r).unsqueeze(-1)
+            exit_val = (y_r.float() * w_col).to(x0.dtype) if weighted else y_r.to(x0.dtype)
+            if use_res:
+                exit_val = x0 + exit_val
+            final_x = torch.where(exiting, exit_val, final_x)
+            if r + 1 < num_recursions:
+                cont = (depths > r).unsqueeze(-1)
+                cur_x = torch.where(cont, y_r.to(x0.dtype), cur_x)
 
     hidden_states, residual = final_x, None
     model._maybe_add_hidden_state(aux_hidden_states, b, hidden_states, residual)
