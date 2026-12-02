@@ -155,7 +155,7 @@ class LoopedQwen3_5TextModel(M.Qwen3_5TextModel):
         ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
 
         def stack(h: torch.Tensor, r: int) -> torch.Tensor:
-            layers = self.layers[a:b] if r == 0 else self._loop_aliases[r - 1]
+            layers = self.layers[a:b] if (r == 0 or past_key_values is None) else self._loop_aliases[r - 1]
             for j, layer in enumerate(layers):  # nn.Module.__call__: our checkpoint, not the layer's own
 
                 def one(x: torch.Tensor, layer: nn.Module = layer, i: int = a + j) -> torch.Tensor:
