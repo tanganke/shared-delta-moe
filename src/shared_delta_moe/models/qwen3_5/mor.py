@@ -28,6 +28,7 @@ from ..mor import (
     TokenChoiceRouter,
     TokenChoiceRouteResult,
     token_choice_loop_batched,
+    token_choice_loop_full_context,
 )
 from .looped import _alias, _sync_alias_training, text_model
 
@@ -50,6 +51,8 @@ def mor_token_choice_layers(
     router_norm_eps: float | None = None,
     bias_update_rate: float = 0.001,
     init_std: float = 0.02,
+    kv_sharing: bool = False,
+    force_max_depth: bool = False,
     backend: str = "auto",
 ) -> nn.Module:
     r"""Convert layers ``[start, start + size)`` of a loaded Qwen3.5 model into a MoR token-choice recursive block
@@ -109,6 +112,8 @@ def mor_token_choice_layers(
         residual=residual,
         router_norm_eps=router_norm_eps,
         bias_update_rate=float(bias_update_rate),
+        kv_sharing=bool(kv_sharing),
+        force_max_depth=bool(force_max_depth),
         backend=backend,
     )
     model_cfg: Any = getattr(model, "config")
@@ -173,13 +178,14 @@ class MoRQwen3_5TextModel(M.Qwen3_5TextModel):
         embeds: Tensor = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         cfg_ref: Any = self.config
         c_mor: dict[str, Any] = cfg_ref.mor
-        if past_key_values is not None and embeds.shape[0] > 1 and int(c_mor["num_recursions"]) > 1:
+        kv_sharing = bool(c_mor.get("kv_sharing", False))
+        if (not kv_sharing) and past_key_values is not None and embeds.shape[0] > 1 and int(c_mor["num_recursions"]) > 1:
             raise NotImplementedError(
                 "MoRQwen3_5TextModel recursion-wise KV caching requires batch_size == 1 "
-                "(or num_recursions == 1); batched cached decoding requires continuous depth-wise batching."
+                "(or num_recursions == 1, or kv_sharing=True); batched selective caching requires continuous depth-wise batching."
             )
         if use_cache and past_key_values is None:
-            if embeds.shape[0] > 1 and int(c_mor["num_recursions"]) > 1:
+            if (not kv_sharing) and embeds.shape[0] > 1 and int(c_mor["num_recursions"]) > 1:
                 # Default config.use_cache=True on a plain B > 1 forward: skip allocating a broken rectangular cache.
                 use_cache = False
             else:
@@ -354,18 +360,37 @@ class MoRQwen3_5TextModel(M.Qwen3_5TextModel):
         )
         drop_empty = (not has_past) or (embeds.shape[0] == 1)
 
-        mor_out = token_choice_loop_batched(
-            stack_fn,
-            h,
-            self.mor_router,
-            attention_mask=compaction_mask,
-            position_embeddings=position_embeddings,
-            position_ids=text_position_ids,
-            valid_mask=valid_mask,
-            force_max_depth=bool(getattr(self, "_mor_force_max_depth", False)),
-            drop_empty_batches=drop_empty,
-            backend=c_mor.get("backend", "auto"),
-        )
+        fmd = bool(getattr(self, "_mor_force_max_depth", c_mor.get("force_max_depth", False)))
+        if kv_sharing:
+            def stack_full(h_in: Tensor, r: int) -> Tensor:
+                layers = base_stack if r == 0 else aliases[r - 1]
+                for j, layer in enumerate(layers):
+                    def one(x_in: Tensor, layer: nn.Module = layer, i: int = a + j) -> Tensor:
+                        return call(layer, x_in, i, lambda *y, **k: nn.Module.__call__(layer, *y, **k))
+                    h_in = checkpoint(one, h_in, use_reentrant=False) if ckpt else one(h_in)
+                return h_in
+
+            mor_out = token_choice_loop_full_context(
+                stack_full,
+                h,
+                self.mor_router,
+                valid_mask=valid_mask,
+                force_max_depth=fmd,
+                backend=c_mor.get("backend", "auto"),
+            )
+        else:
+            mor_out = token_choice_loop_batched(
+                stack_fn,
+                h,
+                self.mor_router,
+                attention_mask=compaction_mask,
+                position_embeddings=position_embeddings,
+                position_ids=text_position_ids,
+                valid_mask=valid_mask,
+                force_max_depth=fmd,
+                drop_empty_batches=drop_empty,
+                backend=c_mor.get("backend", "auto"),
+            )
         h = mor_out.hidden_states
         self.mor_route = mor_out.route
         self.mor_aux = mor_out.route.balancing_loss if self.training else None

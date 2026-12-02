@@ -34,6 +34,7 @@ from torch import Tensor, nn
 from .models.grid import GridHierDeltaMoE, code_bits
 from .models.hier import HierDeltaMoE
 from .models.looped import ROUTINGS, LoopUpdate
+from .models.mor import TokenChoiceRouter
 from .models.routed_linear import set_table, to_sets
 
 # name -> dimension sharded over the tensor-parallel ranks (the intermediate one); others are replicated
@@ -291,6 +292,7 @@ def register() -> None:
     def _model_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
         model_init(self, vllm_config=vllm_config, prefix=prefix)
         _setup_vllm_loop(self, vllm_config, prefix)
+        _setup_vllm_mor(self, vllm_config, prefix)
 
     def _model_forward(
         self: Any,
@@ -299,9 +301,11 @@ def register() -> None:
         intermediate_tensors: Any = None,
         inputs_embeds: Tensor | None = None,
     ) -> Any:
-        if getattr(self, "_loop_cfg", None) is None:
-            return model_forward(self, input_ids, positions, intermediate_tensors, inputs_embeds)
-        return _run_vllm_loop(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+        if getattr(self, "_loop_cfg", None) is not None:
+            return _run_vllm_loop(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+        if getattr(self, "_mor_cfg", None) is not None:
+            return _run_vllm_mor(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+        return model_forward(self, input_ids, positions, intermediate_tensors, inputs_embeds)
 
     M.Qwen3_5DecoderLayer.__init__ = _init  # type: ignore[method-assign]
     M.Qwen3_5ForCausalLMBase.__init__ = _lm_init  # type: ignore[method-assign]
@@ -443,6 +447,172 @@ def _run_vllm_loop(
         h = model.loop_update.blend(h, run_stack(anchor + model.loop_update.feedback(h), aliases[r]))
 
     hidden_states, residual = h, None
+    model._maybe_add_hidden_state(aux_hidden_states, b, hidden_states, residual)
+
+    for layer_idx in range(b, model.end_layer):
+        hidden_states, residual = model.layers[layer_idx](
+            positions=positions, hidden_states=hidden_states, residual=residual
+        )
+        model._maybe_add_hidden_state(aux_hidden_states, layer_idx + 1, hidden_states, residual)
+
+    if residual is None:
+        hidden_states = model.norm(hidden_states)
+    else:
+        hidden_states, _ = model.norm(hidden_states, residual)
+    if aux_hidden_states:
+        return hidden_states, aux_hidden_states
+    return hidden_states
+
+
+
+def _setup_vllm_mor(model: Any, vllm_config: Any, prefix: str) -> None:
+    """Wire ``config.mor`` (token-choice routing, ``kv_sharing=True``) into vLLM's ``Qwen3_5Model``: adds
+    ``mor_router`` (loaded from the checkpoint) and per-round KV / GatedDeltaNet cache aliases sharing all layer
+    weights, 100% CUDA-graph and continuous-batching compatible."""
+    from vllm.distributed import get_pp_group
+    from vllm.model_executor.layers.attention import Attention
+
+    config = model.config
+    c = getattr(config, "mor", None)
+    if c is None or int(c.get("num_recursions", 1)) <= 1:
+        model.__dict__["_mor_cfg"] = None
+        return
+
+    assert getattr(model, "_loop_cfg", None) is None, "vllm_plugin: config.loop and config.mor cannot both be set"
+    assert c.get("routing", "token_choice") == "token_choice", f"vllm_plugin: unsupported mor routing {c.get('routing')!r}"
+    assert get_pp_group().world_size == 1, "vllm_plugin: MoR layers require pipeline_parallel_size == 1"
+    a, size, num_recursions = int(c["start"]), int(c["size"]), int(c["num_recursions"])
+    b, n = a + size, config.num_hidden_layers
+    assert 0 <= a < b <= n and num_recursions >= 2, f"invalid mor config: {c}"
+
+    dev = model.embed_tokens.weight.device
+    router = TokenChoiceRouter(
+        config.hidden_size,
+        num_recursions,
+        router_type=str(c.get("router_type", "linear")),
+        router_hidden=c.get("router_hidden"),
+        router_func=str(c.get("router_func", "softmax")),
+        alpha=c.get("alpha"),
+        temp=float(c.get("temp", 1.0)),
+        balancing=str(c.get("balancing", "loss")),
+        z_loss=False,
+        gating=str(c.get("gating", "weighted")),
+        residual=bool(c.get("residual", True)),
+        router_norm_eps=c.get("router_norm_eps"),
+        device=dev,
+        dtype=torch.float32,
+    )
+    if router.router_bias is not None:
+        # Expose router_bias as a non-grad Parameter so vLLM's named_parameters() weight loader loads it automatically.
+        bias_t = router.router_bias.detach().clone()
+        del router._buffers["router_bias"]
+        router.register_parameter("router_bias", nn.Parameter(bias_t, requires_grad=False))
+    model.mor_router = router
+
+    def _clone_module(mod: nn.Module) -> Any:
+        m = copy.copy(mod)
+        m._modules = mod._modules.copy()
+        m._parameters = mod._parameters.copy()
+        m._buffers = mod._buffers.copy()
+        return m
+
+    kv_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
+    assert kv_dtype in ("auto", "bfloat16", "float16"), (
+        f"vllm_plugin: MoR aliases do not yet support quantized kv_cache_dtype={kv_dtype!r}"
+    )
+    static_ctx = vllm_config.compilation_config.static_forward_context
+    aliases: list[list[Any]] = [[model.layers[i] for i in range(a, b)]]
+    for r in range(1, num_recursions):
+        round_layers = []
+        for j in range(size):
+            orig = model.layers[a + j]
+            slot = n + (r - 1) * size + j
+            alias_prefix = f"{prefix}.layers.{slot}" if prefix else f"layers.{slot}"
+            layer_alias = _clone_module(orig)
+            layer_alias.layer_idx = slot
+            if orig.layer_type == "full_attention":
+                sa = orig.self_attn
+                sa_alias = _clone_module(sa)
+                sa_alias.attn = Attention(
+                    sa.num_heads,
+                    sa.head_dim,
+                    sa.scaling,
+                    num_kv_heads=sa.num_kv_heads,
+                    cache_config=vllm_config.cache_config,
+                    quant_config=vllm_config.quant_config,
+                    prefix=f"{alias_prefix}.self_attn.attn",
+                    **(
+                        {"layer_idx": slot, "dual_chunk_attention_config": sa.dual_chunk_attention_config}
+                        if getattr(sa, "dual_chunk_attention_config", None)
+                        else {}
+                    ),
+                )
+                layer_alias.self_attn = sa_alias
+            elif orig.layer_type == "linear_attention":
+                gdn = orig.linear_attn
+                gdn_alias = _clone_module(gdn)
+                gdn_alias.prefix = f"{alias_prefix}.linear_attn"
+                gdn_alias.layer_idx = slot
+                if "kv_cache" in gdn.__dict__:
+                    gdn_alias.kv_cache = [torch.tensor([]) for _ in gdn.kv_cache]
+                if gdn_alias.prefix in static_ctx:
+                    raise ValueError(f"Duplicate layer name: {gdn_alias.prefix}")
+                static_ctx[gdn_alias.prefix] = gdn_alias
+                layer_alias.linear_attn = gdn_alias
+            else:
+                raise ValueError(f"Invalid layer_type {orig.layer_type}")
+            round_layers.append(layer_alias)
+        aliases.append(round_layers)
+    model.__dict__["_mor_cfg"] = (a, b, num_recursions, bool(c.get("force_max_depth", False)))
+    model.__dict__["_mor_aliases"] = aliases
+
+
+def _run_vllm_mor(
+    model: Any,
+    input_ids: Tensor | None,
+    positions: Tensor,
+    intermediate_tensors: Any,
+    inputs_embeds: Tensor | None,
+) -> Any:
+    hidden_states = inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids)
+    residual: Tensor | None = None
+    aux_hidden_states = model._maybe_add_hidden_state([], 0, hidden_states, residual)
+
+    a, b, num_recursions, force_max_depth = model._mor_cfg
+    for layer_idx in range(a):
+        hidden_states, residual = model.layers[layer_idx](
+            positions=positions, hidden_states=hidden_states, residual=residual
+        )
+        model._maybe_add_hidden_state(aux_hidden_states, layer_idx + 1, hidden_states, residual)
+
+    x0 = hidden_states if residual is None else (hidden_states + residual)
+    router: TokenChoiceRouter = model.mor_router
+    depths, weights = router.route_inference(x0, force_max_depth=force_max_depth)
+    w_col = weights.unsqueeze(-1)
+    weighted = router.gating == "weighted"
+    use_res = router.residual
+
+    def run_stack(x_in: Tensor, round_layers: list[Any]) -> Tensor:
+        hs, res = x_in.clone(), None
+        for layer in round_layers:
+            hs, res = layer(positions=positions, hidden_states=hs, residual=res)
+        return hs if res is None else (hs + res)
+
+    aliases = model._mor_aliases
+    final_x = x0.clone() if use_res else torch.zeros_like(x0)
+    cur_x = x0
+    for r in range(num_recursions):
+        y_r = run_stack(cur_x, aliases[r])
+        exiting = (depths == r).unsqueeze(-1)
+        exit_val = (y_r.float() * w_col).to(x0.dtype) if weighted else y_r.to(x0.dtype)
+        if use_res:
+            exit_val = x0 + exit_val
+        final_x = torch.where(exiting, exit_val, final_x)
+        if r + 1 < num_recursions:
+            cont = (depths > r).unsqueeze(-1)
+            cur_x = torch.where(cont, y_r.to(x0.dtype), cur_x)
+
+    hidden_states, residual = final_x, None
     model._maybe_add_hidden_state(aux_hidden_states, b, hidden_states, residual)
 
     for layer_idx in range(b, model.end_layer):

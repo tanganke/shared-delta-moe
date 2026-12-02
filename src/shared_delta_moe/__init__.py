@@ -13,6 +13,7 @@ from .models.mor import (
     routing_entropy,
     token_choice_loop_batched,
     token_choice_loop_flat,
+    token_choice_loop_full_context,
 )
 from .ops import mlp
 from .testing import random_experts
@@ -36,4 +37,5 @@ __all__ = [
     "routing_entropy",
     "token_choice_loop_batched",
     "token_choice_loop_flat",
+    "token_choice_loop_full_context",
 ]

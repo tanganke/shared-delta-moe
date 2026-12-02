@@ -363,6 +363,28 @@ class TokenChoiceRouter(nn.Module):
         target = 1.0 / float(self.num_recursions)
         self.router_bias.add_(rate * torch.sign(target - ratio))
 
+    def route_inference(
+        self,
+        x: Tensor,
+        *,
+        force_max_depth: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        """CUDA-graph-safe inference-only routing returning ``(depths, weights)`` with zero host syncs."""
+        prefix_shape = x.shape[:-1]
+        logits = self.logits(x.reshape(-1, x.shape[-1])).float() / self.temp
+        probs = (
+            torch.sigmoid(logits) * self.alpha
+            if self.router_func == "sigmoid"
+            else F.softmax(logits, dim=-1) * self.alpha
+        )
+        if force_max_depth:
+            depths = torch.full((logits.shape[0],), self.num_recursions - 1, dtype=torch.int64, device=x.device)
+        else:
+            scores = probs + self.router_bias.unsqueeze(0) if self.router_bias is not None else probs
+            depths = scores.argmax(dim=-1)
+        weights = probs.gather(-1, depths.unsqueeze(-1)).squeeze(-1)
+        return depths.view(prefix_shape), weights.view(prefix_shape)
+
     def route(
         self,
         x: Tensor,
@@ -904,6 +926,54 @@ def token_choice_loop_batched(
         cur_orig_flat = next_orig_flat
 
     return TokenChoiceOutput(hidden_states=final_x.view(B, S, H), route=route)
+
+
+# --------------------------------------------------------------------------------------------- Full-context (KV-sharing) loop
+
+
+def token_choice_loop_full_context(
+    stack: Callable[[Tensor, int], Tensor],
+    x: Tensor,
+    router: TokenChoiceRouter,
+    *,
+    valid_mask: Tensor | None = None,
+    force_max_depth: bool = False,
+    backend: str = "auto",
+) -> TokenChoiceOutput:
+    r"""Run MoR token-choice routing in full-context (KV-sharing) mode (Paper Section 2.2.2 & Section 4.3).
+
+    Every recursion round :math:`r` runs ``stack(cur_x, r)`` over the full sequence (preserving aligned KV /
+    linear-attention states so deeper tokens can attend to earlier tokens that exited early). Exiting tokens
+    (:math:`d_t = r`) write :math:`\mathcal{H}_t^1 + w_t y_t^{(r)}` to ``final_x``; continuing tokens
+    (:math:`d_t > r`) advance ``cur_x`` to :math:`y_t^{(r)}` while exited tokens stay frozen. Matches vLLM
+    ``_run_vllm_mor`` (CUDA-graph & continuous-batching compatible) bit-for-bit.
+    """
+    orig_shape = x.shape
+    H = orig_shape[-1]
+    mode = _resolve_backend(backend, x.reshape(-1, H), router.num_recursions)
+    route = router.route(x, valid_mask=valid_mask, force_max_depth=force_max_depth, backend=mode)
+    if x.numel() == 0:
+        return TokenChoiceOutput(hidden_states=x.clone(), route=route)
+
+    depths = route.depths
+    weights = route.weights.unsqueeze(-1)
+    weighted = router.gating == "weighted"
+    residual = router.residual
+
+    final_x = x.clone() if residual else torch.zeros_like(x)
+    cur_x = x
+    for r in range(router.num_recursions):
+        y_r = stack(cur_x, r)
+        exiting = (depths == r).unsqueeze(-1)
+        exit_val = (y_r.float() * weights).to(x.dtype) if weighted else y_r.to(x.dtype)
+        if residual:
+            exit_val = x + exit_val
+        final_x = torch.where(exiting, exit_val, final_x)
+        if r + 1 < router.num_recursions:
+            cont = (depths > r).unsqueeze(-1)
+            cur_x = torch.where(cont, y_r.to(x.dtype), cur_x)
+
+    return TokenChoiceOutput(hidden_states=final_x, route=route)
 
 
 # --------------------------------------------------------------------------------------------- High-level block
